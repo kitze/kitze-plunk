@@ -1,0 +1,63 @@
+{
+  "name": "@kitze/plunk",
+  "version": "0.1.0",
+  "description": "Minimal, runtime-agnostic fetch + Zod TypeScript client for the Plunk Next API (transactional email, events, contacts, idempotency keys, and typed error envelopes).",
+  "type": "module",
+  "license": "MIT",
+  "author": "Kitze <kristijan.mkd@gmail.com>",
+  "homepage": "https://github.com/kitze/kitze-plunk",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kitze/kitze-plunk.git"
+  },
+  "bugs": {
+    "url": "https://github.com/kitze/kitze-plunk/issues"
+  },
+  "keywords": [
+    "plunk",
+    "useplunk",
+    "email",
+    "transactional-email",
+    "zod",
+    "fetch",
+    "typescript",
+    "kitze"
+  ],
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "prepublishOnly": "pnpm typecheck && pnpm test && pnpm build"
+  },
+  "dependencies": {
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "tsup": "^9.0.0",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.2"
+  }
+}
