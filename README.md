@@ -1,7 +1,7 @@
 <!-- readme-sync:repo:start -->
-# kitze-plunk
+# kitze\-plunk
 
-Minimal, runtime-agnostic fetch + Zod TypeScript client for the Plunk Next API (transactional email, events, contacts, idempotency keys, and typed error envelopes).
+Minimal, runtime\-agnostic fetch \+ Zod TypeScript client for the Plunk Next API \(transactional email, events, contacts, idempotency keys, and typed error envelopes\)\.
 <!-- readme-sync:repo:end -->
 
 <!-- readme-sync:header:start -->
