@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   createPlunkClient,
@@ -346,6 +346,321 @@ describe("plunk client", () => {
     expect(requests[0]?.headers.get("x-app-name")).toBe("flavors");
     expect(requests[0]?.signal).toBe(controller.signal);
   });
+
+  it("rejects invalid timeoutMs configuration", () => {
+    for (const timeoutMs of [-1, Number.NaN, Number.POSITIVE_INFINITY, 1.5, 2_147_483_648]) {
+      expect(() =>
+        createPlunkClient({ secretKey: "sk_test", timeoutMs })
+      ).toThrow(PlunkApiError);
+    }
+    expect(() =>
+      createPlunkClient({ secretKey: "sk_test", timeoutMs: 0 })
+    ).not.toThrow();
+    expect(() =>
+      createPlunkClient({ secretKey: "sk_test", timeoutMs: 2_147_483_647 })
+    ).not.toThrow();
+  });
+
+  it("rejects explicitly blank idempotency keys before making network calls", async () => {
+    const { client, requests } = clientWithResponse(() =>
+      jsonResponse(200, {
+        data: { emails: [], timestamp: "2026-09-04T00:00:00.000Z" },
+        success: true,
+      })
+    );
+
+    await expect(
+      client.sendEmail({ ...baseSendRequest, idempotencyKey: "" })
+    ).rejects.toMatchObject({ code: "INVALID_REQUEST", statusCode: 400 });
+    await expect(
+      client.sendEmail({ ...baseSendRequest, idempotencyKey: "   " })
+    ).rejects.toMatchObject({ code: "INVALID_REQUEST", statusCode: 400 });
+    expect(requests).toHaveLength(0);
+
+    await client.sendEmail({ ...baseSendRequest, idempotencyKey: undefined });
+    expect(requests[0]?.headers.get("idempotency-key")).toBeNull();
+
+    await client.sendEmail({ ...baseSendRequest, idempotencyKey: "  idem-padded  " });
+    expect(requests[1]?.headers.get("idempotency-key")).toBe("idem-padded");
+  });
+
+  it("overrides default headers case-insensitively without duplicating values", async () => {
+    const { client, requests } = clientWithResponse(
+      jsonResponse(200, {
+        data: { emails: [], timestamp: "2026-09-04T00:00:00.000Z" },
+        success: true,
+      }),
+      {
+        headers: {
+          "content-type": "text/plain",
+          "idempotency-key": "default-key",
+          "x-custom": "keep-me",
+        },
+      }
+    );
+
+    await client.sendEmail({ ...baseSendRequest, idempotencyKey: "request-42" });
+    expect(requests[0]?.headers.get("content-type")).toBe("application/json");
+    expect(requests[0]?.headers.get("idempotency-key")).toBe("request-42");
+    expect(requests[0]?.headers.get("x-custom")).toBe("keep-me");
+  });
+
+  it("trims recipient emails and rejects sparse or whitespace recipient arrays", async () => {
+    const { client, requests } = clientWithResponse(() =>
+      jsonResponse(200, {
+        data: { emails: [], timestamp: "2026-09-04T00:00:00.000Z" },
+        success: true,
+      })
+    );
+
+    const sparse = new Array<string>(1);
+    await expect(
+      client.sendEmail({ ...baseSendRequest, to: sparse })
+    ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    await expect(
+      client.sendEmail({ ...baseSendRequest, to: ["ok@example.com", "   "] })
+    ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    expect(requests).toHaveLength(0);
+
+    await client.sendEmail({ ...baseSendRequest, to: "  user@example.com  " });
+    expect(JSON.parse(requests[0]?.body ?? "{}").to).toBe("user@example.com");
+
+    await client.sendEmail({
+      ...baseSendRequest,
+      to: ["  a@example.com ", " b@example.com  "],
+    });
+    expect(JSON.parse(requests[1]?.body ?? "{}").to).toEqual([
+      "a@example.com",
+      "b@example.com",
+    ]);
+  });
+
+  it("preserves non-2xx HTTP status over mismatched error envelope statusCode", async () => {
+    const { client: client503 } = clientWithResponse(
+      jsonResponse(503, {
+        error: {
+          code: "UPSTREAM_UNAVAILABLE",
+          message: "Downstream unavailable",
+          statusCode: 400,
+        },
+        success: false,
+      })
+    );
+    await expect(client503.sendEmail(baseSendRequest)).rejects.toMatchObject({
+      code: "UPSTREAM_UNAVAILABLE",
+      statusCode: 503,
+    });
+
+    const { client: client429 } = clientWithResponse(
+      jsonResponse(429, {
+        error: {
+          code: "RATE_LIMITED",
+          message: "Too many requests",
+        },
+        success: false,
+      })
+    );
+    await expect(client429.sendEmail(baseSendRequest)).rejects.toMatchObject({
+      code: "RATE_LIMITED",
+      statusCode: 429,
+    });
+
+    const { client: client200 } = clientWithResponse(
+      jsonResponse(200, {
+        error: {
+          code: "VALIDATION_ERROR",
+          message: "Bad payload",
+          statusCode: 422,
+        },
+        success: false,
+      })
+    );
+    await expect(client200.sendEmail(baseSendRequest)).rejects.toMatchObject({
+      code: "VALIDATION_ERROR",
+      statusCode: 422,
+    });
+  });
+
+  it("rejects invalid or unsuccessful subscription acknowledgements", async () => {
+    const cases: Response[] = [
+      jsonResponse(200, {
+        error: { message: "Subscription failed" },
+        success: false,
+      }),
+      new Response("not-json", { status: 200 }),
+      new Response("<html>OK</html>", { status: 200 }),
+      jsonResponse(200, {}),
+    ];
+
+    for (const res of cases) {
+      const { client } = clientWithResponse(res);
+      await expect(client.subscribe("a@example.com")).rejects.toMatchObject({
+        code: "UNEXPECTED_RESPONSE",
+      });
+    }
+
+    const { client: client204 } = clientWithResponse(
+      new Response(null, { status: 204 })
+    );
+    await expect(client204.unsubscribe("a@example.com")).resolves.toBeUndefined();
+  });
+
+  it("rejects malformed or failed trackEvent and deleteContact responses", async () => {
+    for (const body of [
+      { success: false },
+      { error: "Internal failure" },
+      { data: { event: 123 }, success: true },
+    ]) {
+      const { client } = clientWithResponse(jsonResponse(200, body));
+      await expect(
+        client.trackEvent({ email: "a@example.com", event: "clicked" })
+      ).rejects.toMatchObject({ code: "UNEXPECTED_RESPONSE" });
+    }
+
+    for (const body of [
+      { error: "Deletion failed" },
+      { data: { id: 123 }, success: true },
+      { success: false },
+    ]) {
+      const { client } = clientWithResponse(jsonResponse(200, body));
+      await expect(client.deleteContact("cnt_1")).rejects.toMatchObject({
+        code: "UNEXPECTED_RESPONSE",
+      });
+    }
+  });
+
+  it("does not mistake contact metadata under data for an enveloped contact response", async () => {
+    const { client } = clientWithResponse(
+      jsonResponse(200, {
+        data: {
+          email: "billing@example.com",
+          id: "external_123",
+        },
+        email: "customer@example.com",
+        id: "cnt_42",
+        subscribed: true,
+        success: true,
+      })
+    );
+
+    const contact = await client.upsertContact({ email: "customer@example.com" });
+    expect(contact).toEqual({
+      data: {
+        email: "billing@example.com",
+        id: "external_123",
+      },
+      email: "customer@example.com",
+      id: "cnt_42",
+      subscribed: true,
+    });
+  });
+
+  describe("timeout fallback when AbortSignal.any is unavailable", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    });
+
+    it("enforces timeout, caller cancellation, and cleanup without AbortSignal.any", async () => {
+      vi.useFakeTimers();
+      const origAny = AbortSignal.any;
+      Object.defineProperty(AbortSignal, "any", {
+        configurable: true,
+        value: undefined,
+        writable: true,
+      });
+
+      try {
+        // 1. Timeout fires when caller signal stays open
+        let capturedSignal: AbortSignal | undefined;
+        const clientTimeout = createPlunkClient({
+          apiUrl: "https://plunk.test",
+          fetch: (_input, init) => {
+            capturedSignal = init?.signal ?? undefined;
+            return new Promise((_resolve, reject) => {
+              capturedSignal?.addEventListener("abort", () =>
+                reject(capturedSignal?.reason)
+              );
+            });
+          },
+          secretKey: "sk_test",
+          timeoutMs: 100,
+        });
+
+        const callerCtrl = new AbortController();
+        const pending = clientTimeout.sendEmail({
+          ...baseSendRequest,
+          signal: callerCtrl.signal,
+        });
+        const caught = pending.catch((err) => err);
+        await vi.advanceTimersByTimeAsync(100);
+        const err = await caught;
+        expect(err).toBeInstanceOf(DOMException);
+        expect((err as DOMException).name).toBe("TimeoutError");
+
+        // 2. Caller cancellation aborts immediately
+        const callerCtrl2 = new AbortController();
+        let capturedSignal2: AbortSignal | undefined;
+        const clientCancel = createPlunkClient({
+          apiUrl: "https://plunk.test",
+          fetch: (_input, init) => {
+            capturedSignal2 = init?.signal ?? undefined;
+            if (capturedSignal2?.aborted) {
+              return Promise.reject(capturedSignal2.reason);
+            }
+            return new Promise((_resolve, reject) => {
+              capturedSignal2?.addEventListener("abort", () =>
+                reject(capturedSignal2?.reason)
+              );
+            });
+          },
+          secretKey: "sk_test",
+          timeoutMs: 5000,
+        });
+        const pending2 = clientCancel.sendEmail({
+          ...baseSendRequest,
+          signal: callerCtrl2.signal,
+        });
+        const caught2 = pending2.catch((e) => e);
+        callerCtrl2.abort(new Error("user cancelled"));
+        expect(await caught2).toMatchObject({ message: "user cancelled" });
+
+        // 3. Already-aborted signal aborts without leaking timers
+        const preAborted = new AbortController();
+        preAborted.abort(new Error("already aborted"));
+        const pending3 = clientCancel.sendEmail({
+          ...baseSendRequest,
+          signal: preAborted.signal,
+        });
+        await expect(pending3).rejects.toMatchObject({
+          message: "already aborted",
+        });
+
+        // 4. Successful completion clears the timeout timer
+        const clientOk = createPlunkClient({
+          apiUrl: "https://plunk.test",
+          fetch: () =>
+            Promise.resolve(
+              jsonResponse(200, {
+                data: { emails: [], timestamp: "2026-09-04T00:00:00.000Z" },
+                success: true,
+              })
+            ),
+          secretKey: "sk_test",
+          timeoutMs: 5000,
+        });
+        const okCtrl = new AbortController();
+        await clientOk.sendEmail({ ...baseSendRequest, signal: okCtrl.signal });
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        Object.defineProperty(AbortSignal, "any", {
+          configurable: true,
+          value: origAny,
+          writable: true,
+        });
+      }
+    });
+  });
 });
 
 describe("helpers", () => {
@@ -359,12 +674,29 @@ describe("helpers", () => {
       email: "hi@zts.dev",
       name: "Zero To Shipped",
     });
+    expect(parsePlunkSender('"Jane \\"JJ\\" Doe" <jane@example.com>')).toEqual({
+      email: "jane@example.com",
+      name: 'Jane "JJ" Doe',
+    });
+    expect(parsePlunkSender('"A \\\\ B" <ab@example.com>')).toEqual({
+      email: "ab@example.com",
+      name: "A \\ B",
+    });
     expect(parsePlunkSender("<bare@example.com>")).toBe("bare@example.com");
   });
 
   it("escapes plain text into safe HTML pre blocks", () => {
     expect(textToHtml(`Hi <kitze> & "friends" 'yo'`)).toBe(
       '<pre style="font-family:inherit;white-space:pre-wrap">Hi &lt;kitze&gt; &amp; &quot;friends&quot; &#39;yo&#39;</pre>'
+    );
+    expect(textToHtml("\nHello")).toBe(
+      '<pre style="font-family:inherit;white-space:pre-wrap">\n\nHello</pre>'
+    );
+    expect(textToHtml("\r\nHello")).toBe(
+      '<pre style="font-family:inherit;white-space:pre-wrap">\n\r\nHello</pre>'
+    );
+    expect(textToHtml("\n\nHello")).toBe(
+      '<pre style="font-family:inherit;white-space:pre-wrap">\n\n\nHello</pre>'
     );
   });
 });

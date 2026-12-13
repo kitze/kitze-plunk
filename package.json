@@ -1,6 +1,6 @@
 {
   "name": "@kitze/plunk",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Minimal, runtime-agnostic fetch + Zod TypeScript client for the Plunk Next API (transactional email, events, contacts, idempotency keys, and typed error envelopes).",
   "type": "module",
   "license": "MIT",
